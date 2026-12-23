@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo, black_out};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
@@ -139,10 +139,7 @@ impl X11 {
         None
     }
 
-    fn describe(&self, id: Window) -> Option<X11Window> {
-        if id == x11rb::NONE || id == self.root {
-            return None;
-        }
+    fn describe(&self, id: Window, pid: Option<u32>) -> Option<X11Window> {
         let attrs = self.conn.get_window_attributes(id).ok()?.reply().ok()?;
         if attrs.class != WindowClass::INPUT_OUTPUT {
             return None;
@@ -164,14 +161,13 @@ impl X11 {
             let o = self.conn.translate_coordinates(id, frame, 0, 0).ok()?.reply().ok()?;
             [o.dst_x as i32, o.dst_y as i32]
         };
-        let pid = self.verified_pid(id)?;
         let hidden = self
             .prop32(id, self.atoms.wm_state, AtomEnum::ATOM, 64)
             .is_some_and(|states| states.contains(&self.atoms.wm_state_hidden));
         Some(X11Window {
             id,
             frame,
-            pid: Some(pid),
+            pid,
             rect: [at.dst_x as i32, at.dst_y as i32, geo.width as i32, geo.height as i32],
             offset,
             viewable: attrs.map_state == MapState::VIEWABLE,
@@ -179,14 +175,20 @@ impl X11 {
         })
     }
 
-    /// Managed windows bottom to top (`_NET_CLIENT_LIST_STACKING`, else
-    /// `_NET_CLIENT_LIST`), plus override-redirect top-levels (menus,
-    /// tooltips). Without a window manager: the root's children. Only
-    /// clients with a local pid confirmed by XRes 1.2 are listed.
+    /// Only clients with a local pid confirmed by XRes 1.2 can be targets.
     pub fn list(&self) -> Vec<X11Window> {
         if !self.has_xres {
             return Vec::new();
         }
+        self.window_ids()
+            .filter_map(|id| self.describe(id, Some(self.verified_pid(id)?)))
+            .collect()
+    }
+
+    /// Managed windows bottom to top (`_NET_CLIENT_LIST_STACKING`, else
+    /// `_NET_CLIENT_LIST`), plus override-redirect top-levels (menus,
+    /// tooltips). Without a window manager: the root's children.
+    fn window_ids(&self) -> impl Iterator<Item = Window> {
         // A window manager can publish an empty list. Only a missing list
         // warrants falling back to the root's ordinary children.
         let listed = self
@@ -220,7 +222,7 @@ impl X11 {
                 seen.insert(c);
             }
         }
-        ids.into_iter().filter_map(|id| self.describe(id)).collect()
+        ids.into_iter().filter(|&id| id != x11rb::NONE && id != self.root)
     }
 
     /// Monitors from RandR, primary first; the whole screen without RandR.
@@ -334,26 +336,74 @@ impl X11 {
             let Some(start_time) = probe.start_time(pid) else {
                 continue;
             };
-            let mut names = crate::proc::names(pid);
-            let class = self
-                .conn
-                .get_property(false, w.id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.value)
-                .unwrap_or_default();
-            names.extend(
-                class
-                    .split(|b| *b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned()),
-            );
             out.push(Candidate {
                 binding: TargetBinding { pid, start_time },
-                names,
+                names: self.app_names(&w),
             });
         }
         out
+    }
+
+    /// The names a window's app goes by: /proc name, executable, WM_CLASS.
+    fn app_names(&self, w: &X11Window) -> Vec<String> {
+        let mut names = w.pid.map(crate::proc::names).unwrap_or_default();
+        let class = self
+            .conn
+            .get_property(false, w.id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)
+            .unwrap_or_default();
+        names.extend(
+            class
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned()),
+        );
+        names
+    }
+
+    /// WM_NAME, the title most toolkits also set (any type, read as text).
+    fn title(&self, id: Window) -> String {
+        self.conn
+            .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// The visible parts of password manager windows
+    /// (windows::password_manager_rects). A window above covers one only
+    /// when the window manager manages it (not a popup or an overlay) and
+    /// its depth is not 32 bits (a 32-bit window may be translucent).
+    pub fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        let managed: HashSet<Window> = self
+            .prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let covers = |w: &X11Window| {
+            let depth = self
+                .conn
+                .get_geometry(w.frame)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|g| g.depth);
+            (managed.is_empty() || managed.contains(&w.id)) && depth.is_some_and(|d| d < 32)
+        };
+        // A reported pid is a hint for masking, never proof of ownership.
+        // Redact even when XRes is unavailable or rejects a client's pid.
+        let windows: Vec<_> = self
+            .window_ids()
+            .filter_map(|id| {
+                let pid = self
+                    .prop32(id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
+                    .and_then(|pids| pids.first().copied());
+                self.describe(id, pid)
+            })
+            .collect();
+        windows::password_manager_rects(&windows, &|w| self.app_names(w), &|id| self.title(id), &covers)
     }
 }
 
@@ -621,9 +671,16 @@ impl Capture for X11Capture {
         windows::private_infos(&owned, self.target, |frame| tracked && paint.painted(frame))
     }
 
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        self.x.password_manager_windows()
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let (canvas, owner) = self.grab_canvas(display, plan)?;
-        let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
+        let (mut canvas, owner) = self.grab_canvas(display, plan)?;
+        // Password manager windows, before scaling and JPEG.
+        let hide = plan.hidden_after_grab(|| self.x.password_manager_windows());
+        black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+        let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,

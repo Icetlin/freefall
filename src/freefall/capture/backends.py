@@ -48,13 +48,35 @@ def _wait(fn, timeout: float = 5.0):
     return box["args"]
 
 
+# Password managers and the system's password windows (the Mac app's
+# PasswordManagers.bundleIDs): never in a ScreenCaptureKit frame, whatever
+# --exclude-app adds. The mss fallback cannot leave apps out.
+PASSWORD_MANAGER_BUNDLE_IDS = frozenset(
+    {
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.agilebits.onepassword-osx",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.dashlane.dashlanephonefinal",
+        "com.dashlane.Dashlane",
+        "com.lastpass.LastPass",
+        "me.proton.pass.electron",
+        "ch.protonmail.pass",
+        "com.apple.keychainaccess",
+        "com.apple.Passwords",
+        "com.apple.SecurityAgent",
+    }
+)
+
+
 class SCKBackend:
     name = "screencapturekit"
 
     def __init__(self, exclude_bundle_ids: list[str] | None = None, shows_cursor: bool = True):
         import ScreenCaptureKit  # noqa: F401  (import check)
 
-        self.exclude = set(exclude_bundle_ids or [])
+        self.exclude = set(exclude_bundle_ids or []) | PASSWORD_MANAGER_BUNDLE_IDS
         self.shows_cursor = shows_cursor
         self._filter = None
         self._filter_display: int | None = None
@@ -129,7 +151,12 @@ class MSSBackend:
         }
         with self._mss() as sct:
             shot = sct.grab(region)
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        # ScreenShot.bgra copies the whole buffer. Pillow can read raw directly
+        # and still give us an independent RGB image.
+        pixels = getattr(shot, "raw", None)
+        if pixels is None:
+            pixels = shot.bgra
+        img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
         return downscale(img, max_edge)
 
 
